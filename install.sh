@@ -83,6 +83,14 @@ load_agent() {
   return 1
 }
 
+# sudo can only ask for a password on a tty, and this script gets run in plenty
+# of places that have none -- a pipe, an editor's terminal pane, an agent.
+# There the prompt never appears: sudo fails outright with "a terminal is
+# required to authenticate" and whatever it was guarding is silently skipped.
+# Callers ask this first and print the command they could not run instead, the
+# way the udev and setcap blocks do.
+can_sudo() { sudo -n true 2>/dev/null || [ -t 0 ]; }
+
 echo "Installing dotfiles from $DOTFILES"
 echo ""
 
@@ -104,19 +112,28 @@ command -v apt-get &>/dev/null && HAVE_APT=1
 # a debconf dialog that a headless or backgrounded run can never answer; the
 # defaults it then takes are the ones we want anyway. It rides on the sudo
 # command line because sudo resets the environment, so an export would not
-# reach apt-get.
+# reach apt-get. The no-tty message goes to stderr because some callers discard
+# stdout.
 apt_install() {
+  if ! can_sudo; then
+    echo "  needs root (no tty for sudo), run:" >&2
+    echo "    sudo apt-get install -y $*" >&2
+    return 1
+  fi
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
 }
 
 if [ -n "$HAVE_APT" ]; then
   echo "APT keys:"
   KEYRING=/etc/apt/keyrings/yarn-archive-keyring.gpg
-  if [ ! -f "$KEYRING" ]; then
+  if [ -f "$KEYRING" ]; then
+    echo "  ok: yarn keyring"
+  elif can_sudo; then
     curl -sS https://dl.yarnpkg.com/debian/pubkey.gpg | gpg --dearmor | sudo tee "$KEYRING" > /dev/null
     echo "  installed: yarn keyring"
   else
-    echo "  ok: yarn keyring"
+    echo "  needs root (no tty for sudo), run:"
+    echo "    curl -sS https://dl.yarnpkg.com/debian/pubkey.gpg | gpg --dearmor | sudo tee $KEYRING > /dev/null"
   fi
   echo ""
 
@@ -133,7 +150,16 @@ if [ -n "$HAVE_APT" ]; then
   # A fallback multiplexer for boxes without herdr; tmux.conf is linked below.
   APT_WANT="$APT_WANT tmux"
   # rbenv compiles ruby from source, so these are its build dependencies.
-  APT_WANT="$APT_WANT autoconf patch libssl-dev libyaml-dev libreadline-dev libffi-dev libgmp-dev libncurses-dev libdb-dev uuid-dev"
+  # build-essential first: ruby-build's own dependency list assumes a working
+  # toolchain is already there, so without it the ruby install dies at
+  # "No C compiler found" while configuring its vendored openssl.
+  APT_WANT="$APT_WANT build-essential autoconf patch libssl-dev libyaml-dev libreadline-dev libffi-dev libgmp-dev libncurses-dev libdb-dev uuid-dev"
+  # zlib1g-dev and libgdbm-dev belong to that same list and were missing. A
+  # ruby built without them still builds and runs -- the extension is skipped,
+  # not failed -- so the breakage only shows up later: rubygems inflates every
+  # spec it fetches, so `gem install` dies with "cannot load such file -- zlib"
+  # and no gem can be installed at all.
+  APT_WANT="$APT_WANT zlib1g-dev libgdbm-dev"
   # Stand-ins for macOS `mo status`: btop covers CPU, memory, disk and
   # network. apt ships btop 1.3.0, which predates btop's own GPU support
   # (added in 1.4.0), so the iGPU needs a second tool. nvtop is NOT it --
@@ -146,6 +172,11 @@ if [ -n "$HAVE_APT" ]; then
   # wl-paste (Wayland). Without them a screenshot sits on the clipboard and
   # every GUI app can paste it, but the terminal cannot.
   APT_WANT="$APT_WANT xclip wl-clipboard"
+  # The terminal these dotfiles configure. The Alacritty section below links
+  # alacritty.toml and seeds theme.toml for it, but nothing ever installed the
+  # binary, so on a fresh box that config described a terminal that was not
+  # there. apt has 0.16.x, current enough for the toml schema this config uses.
+  APT_WANT="$APT_WANT alacritty"
   APT_MISSING=""
   for p in $APT_WANT; do
     dpkg -s "$p" &>/dev/null || APT_MISSING="$APT_MISSING $p"
@@ -1229,11 +1260,28 @@ fi
 
 echo ""
 
+# $SHELL is inherited from whichever process started this one, so it reports
+# the shell the installer was launched from, not the account's login shell. Run
+# this from a bash prompt -- or from any terminal opened before `chsh` took
+# effect -- and $SHELL is bash, so exec'ing it drops back into bash with none
+# of the zsh config this script just linked. The passwd entry is the real login
+# shell, so ask for that first and keep $SHELL as the fallback.
+if [ -n "$IS_MACOS" ]; then
+  login_shell="$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | awk '{print $2}')"
+else
+  login_shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)"
+fi
+[ -x "$login_shell" ] || login_shell="${SHELL:-}"
+[ -x "$login_shell" ] || login_shell="$(command -v zsh || echo /bin/sh)"
+
 # A child cannot reload its parent's shell, so replace it -- only on a tty, so
 # pipes and CI just return. DOTFILES_NO_EXEC=1 opts out.
 if [ -t 0 ] && [ -t 1 ] && [ -z "${DOTFILES_NO_EXEC:-}" ]; then
-  echo "Done. Reloading $(basename "${SHELL:-sh}")..."
-  exec "${SHELL:-/bin/zsh}" -l
+  echo "Done. Reloading $(basename "$login_shell")..."
+  # Nothing resets $SHELL on exec, so without this the new zsh would inherit
+  # the same stale value and hand it to tmux, `:shell`, etc.
+  export SHELL="$login_shell"
+  exec "$login_shell" -l
 else
   echo "Done. Restart your shell or run: source ~/.zshrc"
 fi
