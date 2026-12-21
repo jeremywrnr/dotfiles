@@ -149,6 +149,9 @@ if [ -n "$HAVE_APT" ]; then
   APT_WANT="$APT_WANT bfs"
   # A fallback multiplexer for boxes without herdr; tmux.conf is linked below.
   APT_WANT="$APT_WANT tmux"
+  # just runs the recipes in the justfiles many repos ship (cc-relay among
+  # them); the Brewfile installs it on macOS, this does on Linux.
+  APT_WANT="$APT_WANT just"
   # rbenv compiles ruby from source, so these are its build dependencies.
   # build-essential first: ruby-build's own dependency list assumes a working
   # toolchain is already there, so without it the ruby install dies at
